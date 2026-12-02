@@ -15,6 +15,10 @@ git -C "$BBR3_WORK/picoquic" checkout --detach 37bb5d28aaea417649a6d4facc15f54de
 
 `endpoint` 用于 A1–D1 正式统计，`endpoint-trace` 单独采集 BBRv3 内部更新，`endpoint-loss` 开启完整 QUIC 日志和逐包判丢采集。在线推理另用 `endpoint-online` 及其 BBRv1 参照 `endpoint-online-reference`。所有 CMake 产物和生成的 C 文件均放在构建输出目录。
 
+## 仿真平台的流量模型
+
+`bbr3_traffic_step()` 接收业务和反馈事件，并返回下一批进入网络的时间及 bit 数。源码可单独编译，示例演示如何连接宿主仿真器的事件队列。 [接入说明](TRAFFIC-MODEL.zh-CN.md) · [下载源码和示例](https://github.com/qinyishcn/quic-testbed-lab/releases/download/bbr3-traffic-model-v0.1.0/bbr3-traffic-model-v0.1.0.zip)
+
 ## A1–D1、逐次调速和判丢
 
 `FIXTURE_DIR` 指向按[原第三版流程](../v3/README.md)生成的输入目录，含 `fixtures.json`、24 个请求文件和独立模型评分 `model.json`。新实验入口会把 24 个请求的大小及 SHA-256 与原第三版公开清单逐一核对。
