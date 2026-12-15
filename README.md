@@ -1,5 +1,7 @@
 # QUIC / 6G-Testbed 网络波动实验
 
+**多用户上行完整帧调度**：[三种原生 QUIC 基线、用户错峰与全小区折算上界](REPORT.quic-radio-completion.zh-CN.md) · [增强方案与复现](studies/completion/README.md) · [逐场景结果](results/completion/best.csv)
+
 **GBR-CC 论文复现**：[作者 MsQuic 端点、授权反馈与双环对照](REPORT.gbr-cc-reproduction.zh-CN.md) · [构建与复现](studies/gbr_cc/README.md)
 
 **空口与回传双环对照**：[原生 BBRv3、仅空口快环、BBRv3 加空口快环的 40 kB 请求实验](REPORT.cross-layer-loops.zh-CN.md) · [复现与原始数据](studies/cross_layer/README.md)

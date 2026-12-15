@@ -1,0 +1,21 @@
+{
+  "sha256": "09d9c6f3a992e180b4bcf9d713577d4a5b53b6b02f9b9f5bba077ac264792c63",
+  "rows": 679680,
+  "frames": 2718720,
+  "seeds": 32,
+  "batches_per_seed": 8,
+  "simulations": 17760,
+  "repolls": 35,
+  "max_repolls": 2,
+  "max_effect_excluding_repolled_batches": 0.022181372549018974,
+  "max_completion_from_origin_us": 133489,
+  "checked": [
+    "paired offsets",
+    "identical seed/batch/UE keys",
+    "release before completion",
+    "monotone bytes",
+    "no future bytes",
+    "actual <= per-UE floor <= pooled floor",
+    "no inter-batch completion overlap"
+  ]
+}
