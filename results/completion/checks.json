@@ -7,7 +7,8 @@
   "simulations": 17760,
   "repolls": 35,
   "max_repolls": 2,
-  "max_effect_excluding_repolled_batches": 0.022181372549018974,
+  "metric": "per UE, K ms from that UE's first stream, floor separately before averaging",
+  "max_effect_excluding_repolled_batches_Mbps": 0.024019607843137614,
   "max_completion_from_origin_us": 133489,
   "checked": [
     "paired offsets",
@@ -15,7 +16,9 @@
     "release before completion",
     "monotone bytes",
     "no future bytes",
-    "actual <= per-UE floor <= pooled floor",
+    "per UE: actual <= floor <= 4",
+    "identical windows for simultaneous arrivals",
+    "zero baseline repolls",
     "no inter-batch completion overlap"
   ]
 }

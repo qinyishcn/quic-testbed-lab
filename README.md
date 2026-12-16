@@ -1,6 +1,6 @@
 # QUIC / 6G-Testbed 网络波动实验
 
-**多用户上行完整帧调度**：[三种原生 QUIC 基线、用户错峰与全小区折算上界](REPORT.quic-radio-completion.zh-CN.md) · [增强方案与复现](studies/completion/README.md) · [逐场景结果](results/completion/best.csv)
+**多用户上行完整帧调度**：[每用户四流的单用户速率、错峰到达与完整帧折算上界](REPORT.quic-radio-completion.zh-CN.md) · [增强方案与复现](studies/completion/README.md) · [逐场景结果](results/completion/best.csv)
 
 **GBR-CC 论文复现**：[作者 MsQuic 端点、授权反馈与双环对照](REPORT.gbr-cc-reproduction.zh-CN.md) · [构建与复现](studies/gbr_cc/README.md)
 

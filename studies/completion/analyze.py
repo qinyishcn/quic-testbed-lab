@@ -1,4 +1,4 @@
-"""Check pairing, compute finite-batch byte reference values and seed-cluster intervals."""
+"""Measure each UE from its own first submission, then average its four-stream results."""
 import hashlib
 import json
 from pathlib import Path
@@ -25,7 +25,7 @@ def analyze():
     df = pd.read_csv(source, dtype={key:"category" for key in ("scenario","air","policy")})
     assert set(df.scenario) == set(cases)
     assert len(df.policy.unique()) == 15 and set(df.air)=={"RR","PF","Oldest","Grant1"}
-    outputs, inputs = [], {}
+    outputs, per_user, inputs = [], [], {}
     for (case, air, policy), x in df.groupby(["scenario","air","policy"],observed=True,sort=False):
         u = cases[case]
         expected = pd.MultiIndex.from_product([range(86100,86100+N),range(batches),range(u)])
@@ -49,44 +49,53 @@ def analyze():
             assert np.all(count*10000<=cell[:,:,i]) and np.all(relative*10000<=own[:,:,i])
             assert np.all(cell[:,:,i]<=(release<=budget).sum(axis=2)*10000)
             assert np.all(own[:,:,i]<=(release<=budget+arrival[:,:,None]).sum(axis=2)*10000)
-            real = count.sum(axis=1)
-            local = (cell[:,:,i]//10000).sum(axis=1)
-            pooled = cell[:,:,i].sum(axis=1)//10000
-            gap = pooled-real
-            assert np.all(real<=local) and np.all(local<=pooled) and np.all(pooled<=4*u)
-            assert np.all(pooled-local<u)
-            ci = np.quantile(weights@gap.reshape(N,batches).mean(axis=1),[.025,.975])
-            own_real = relative.sum(axis=1)
-            own_local = (own[:,:,i]//10000).sum(axis=1)
+            # Preserve the batch x UE matrix until AFTER integer division.
+            limit = own[:,:,i]//10000
+            assert np.all((relative<=limit) & (limit<=4))
+            if not arrival.any():
+                assert np.array_equal(relative,count) and np.array_equal(own[:,:,i],cell[:,:,i])
+            factor = 80.0/k
+            gap = (limit-relative)*factor
+            # All users sharing a seed are resampled together.
+            ci = np.quantile(weights@gap.reshape(N,batches,u).mean(axis=(1,2)),[.025,.975])
             role = "baseline" if policy in native and air=="RR" else "enhancement"
-            outputs.append(dict(scenario=case,air=air,policy=policy,role=role,K_ms=k,users=u,
-                actual=real.mean(),ue_floor=local.mean(),pool=pooled.mean(),
-                within_gap=(local-real).mean(),across_gap=(pooled-local).mean(),
-                gap=gap.mean(),gap_lo=ci[0],gap_hi=ci[1],
-                gain_pct=100*gap.sum()/real.sum() if real.sum() else np.nan,
-                unused_pct=100*gap.sum()/pooled.sum() if pooled.sum() else np.nan,
-                actual_Mbps=80*real.mean()/k,pool_Mbps=80*pooled.mean()/k,
-                gap_Mbps=80*gap.mean()/k,users_served=(count>0).sum(axis=1).mean(),
-                zero_batches=int((real==0).sum()),own_actual=own_real.mean(),
-                own_ue_floor=own_local.mean(),own_within_gap=(own_local-own_real).mean(),
-                repoll_batches=int((repolls>0).sum()),gap_no_repoll=gap[repolls==0].mean()))
+            key = dict(scenario=case,air=air,policy=policy,role=role,K_ms=k,users=u)
+            outputs.append(dict(**key,ue_samples=relative.size,
+                actual_frames_per_ue=relative.mean(),bound_frames_per_ue=limit.mean(),
+                actual_ue_Mbps=factor*relative.mean(),bound_ue_Mbps=factor*limit.mean(),
+                gap_ue_Mbps=gap.mean(),gap_lo_Mbps=ci[0],gap_hi_Mbps=ci[1],
+                gain_pct=100*(limit-relative).sum()/relative.sum() if relative.sum() else np.nan,
+                any_frame_pct=100*(relative>0).mean(),all_four_pct=100*(relative==4).mean(),
+                common_actual_ue_Mbps=factor*count.mean(),
+                common_bound_ue_Mbps=factor*(cell[:,:,i]//10000).mean(),
+                repoll_batches=int((repolls>0).sum()),gap_no_repoll_Mbps=gap[repolls==0].mean()))
+            if role=="baseline":
+                assert not repolls.any()
+                for j in range(u):
+                    per_user.append(dict(**key,ue=j,batches=N*batches,
+                        actual_ue_Mbps=factor*relative[:,j].mean(),
+                        bound_ue_Mbps=factor*limit[:,j].mean(),
+                        gap_ue_Mbps=gap[:,j].mean()))
     summary = pd.DataFrame(outputs)
     assert len(summary)==37*15*12
     summary.to_csv(ROOT/"summary.csv",index=False,float_format="%.6f")
     base = summary[summary.role=="baseline"]
     enhanced = summary[summary.role=="enhancement"]
     assert len(base)==10*3*12 and set(base.policy)==native and set(base.air)=={"RR"}
-    best = base.loc[base.groupby(["scenario","K_ms"]).actual.idxmax()]
+    best = base.loc[base.groupby(["scenario","K_ms"]).actual_ue_Mbps.idxmax()]
+    pd.DataFrame(per_user).to_csv(ROOT/"per-user.csv",index=False,float_format="%.6f")
     base.to_csv(ROOT/"baseline.csv",index=False,float_format="%.6f")
     enhanced.to_csv(ROOT/"enhancements.csv",index=False,float_format="%.6f")
     best.to_csv(ROOT/"best.csv",index=False,float_format="%.6f")
     audit = dict(sha256=hashlib.sha256(source.read_bytes()).hexdigest(),rows=len(df),
                  frames=4*len(df),seeds=N,batches_per_seed=batches,simulations=len(summary)//12*N,
                  repolls=int(df.repolls.sum()),max_repolls=int(df.repolls.max()),
-                 max_effect_excluding_repolled_batches=float((summary.gap-summary.gap_no_repoll).abs().max()),
+                 metric="per UE, K ms from that UE's first stream, floor separately before averaging",
+                 max_effect_excluding_repolled_batches_Mbps=float((summary.gap_ue_Mbps-summary.gap_no_repoll_Mbps).abs().max()),
                  max_completion_from_origin_us=int(df.filter(regex="^done").max().max()),
                  checked=["paired offsets","identical seed/batch/UE keys","release before completion",
-                          "monotone bytes","no future bytes","actual <= per-UE floor <= pooled floor",
+                          "monotone bytes","no future bytes","per UE: actual <= floor <= 4",
+                          "identical windows for simultaneous arrivals","zero baseline repolls",
                           "no inter-batch completion overlap"])
     (ROOT/"checks.json").write_text(json.dumps(audit,indent=2)+"\n",encoding="utf-8")
     print(audit)
