@@ -12,9 +12,13 @@
 #include "picoquic_bbr.h"
 
 enum { N=8, B=8, F=4, SIZE=10000, K=12, START=1100000, PERIOD=300000 };
-enum { FIFO, RR, B2, B4, B8, SP, WRR, FC, WFQ, SRPT, EDF, ADS, ADAPT, H3, GROUP, MODES };
+enum { FIFO, RR, B2, B4, B8, SP, WRR, FC, WFQ, SRPT, EDF, ADS, ADAPT, H3, GROUP,
+       WRRQ, SWRR, WFQGPS, TREE, FIFOQ, MODES };
+enum { QUANTUM=1220 };
+static const int weight[F]={1,1,2,4};
 static const char *names[] = {"FIFO","RR","Batch2","Batch4","Batch8","SP","WRR","FC","WFQ",
-    "SRPT","EDF-SRPT","ADS","Adaptive","H3-mix","Group"};
+    "SRPT","EDF-SRPT","ADS","Adaptive","H3-mix","Group",
+    "WRR-Q","SWRR","WFQ-GPS","Tree","FIFO-Q"};
 static const char *airs[] = {"RR","PF","Oldest","Grant1"};
 typedef struct { const char *name; int n, spread, step, low, high, gate; } Scenario;
 static const Scenario cases[] = {
@@ -25,6 +29,7 @@ static const Scenario cases[] = {
 };
 typedef struct {
     uint64_t release, done, reply;
+    double virtual_start;
     int delivered, bytes, at[K], own[K];
     unsigned char seen[SIZE];
 } Frame;
@@ -112,17 +117,59 @@ void observe_rx(picoquic_cnx_t *c, uint64_t id, uint64_t offset, size_t len) {
     }
 }
 
+/* At an arrival, solve sum(clamp((V-start_i)*w_i,0,SIZE)) = new bytes
+ * served since the batch began. A deleted stream has already sent all data.
+ * Tags use the QUIC new-data service clock, not ACK or radio deliveries. */
+static double virtual_time(User *a, int i) {
+    int j=(i-1)%F, base=i-j, served=0;
+    double active_weight=0, weighted_start=0, end[F], max_end=0;
+    for (int t=0;t<j;++t) {
+        picoquic_stream_head_t *s=picoquic_find_stream(a->client,4*(base+t));
+        served+=s ? (int)s->sent_offset : SIZE;
+        double start=a->f[base+t].virtual_start;
+        active_weight+=weight[t];
+        weighted_start+=start*weight[t];
+        end[t]=start+(double)SIZE/weight[t];
+        max_end=fmax(max_end,end[t]);
+    }
+    if (served==j*SIZE) return max_end;
+    for (;;) {
+        assert(active_weight>0);
+        double v=(served+weighted_start)/active_weight;
+        int t=0;
+        while (t<j && end[t]>=v) ++t;
+        if (t==j) return v;
+        active_weight-=weight[t];
+        weighted_start-=a->f[base+t].virtual_start*weight[t];
+        served-=SIZE;
+        end[t]=INFINITY;
+    }
+}
+
 /* Smaller key first. Fixed stream classes allow a fair comparison on identical
  * frame sizes. Batch policies count full-sized equivalent STREAM payloads. */
 static double score(picoquic_cnx_t *c, picoquic_stream_head_t *s) {
     User *a=c->callback_ctx;
     int i=s->stream_id/4, j=(i-1)%F;
     int sent=(int)s->sent_offset, rem=SIZE-sent;
-    const int weight[]={1,1,2,4};
     picoquic_path_t *p=c->path[0];
     double rtt=fmax(1,p->smoothed_rtt), pace=fmax(1,p->pacing.rate);
     Frame *f=a->f+i;
     switch (mode) {
+    case WRRQ: return (sent/(QUANTUM*weight[j]))*F+j;
+    case SWRR: {
+        /* One token at a time, distributed across eight positions.
+         * S1 S4 S3 S4 S2 S4 S3 S4. Only eligible streams compete. */
+        static const int first[F]={0,4,2,1};
+        return first[j]+(sent/QUANTUM)*(8/weight[j]);
+    }
+    case WFQGPS:
+        if (sent%QUANTUM) return -1; /* finish the selected logical chunk */
+        return f->virtual_start+(double)(sent+(rem<QUANTUM ? rem : QUANTUM))/weight[j];
+    case TREE:
+        /* S1 is parent of S2..S4. When it is ineligible, weighted
+         * round robin among the eligible children uses weights 1:2:4. */
+        return j==0 ? -1 : (sent/(QUANTUM*weight[j]))*F+j;
     case B2: case B4: case B8: return (sent/(1220*(2<<(mode-B2))))*F+j;
     case WRR: return (sent/(1220*weight[j]))*F+j;
     case FC: return sent;
@@ -151,7 +198,7 @@ static double score(picoquic_cnx_t *c, picoquic_stream_head_t *s) {
 }
 /* Return 2 to keep picoquic's unmodified first-eligible selection. */
 int rank_stream(picoquic_cnx_t *c, picoquic_stream_head_t *s, picoquic_stream_head_t *best) {
-    if (mode<=RR || mode==SP || !c->client_mode || !s->stream_id) return 2;
+    if (mode<=RR || mode==SP || mode==FIFOQ || !c->client_mode || !s->stream_id) return 2;
     if (!best) return 1;
     double left=score(c,s), right=score(c,best);
     return left<right || (left==right && s->stream_id<best->stream_id);
@@ -285,7 +332,17 @@ static void simulate(const char *cert, const char *key) {
                     assert(a->f[i-1].reply && a->f[i-1].reply<origin((i-1)/F));
                     assert(!a->head);
                 }
-                assert(!picoquic_add_to_stream(a->client,4*i,payload,i?SIZE:sizeof(payload),1));
+                if (i && mode>=WRRQ) {
+                    if (mode==WFQGPS) a->f[i].virtual_start=virtual_time(a,i);
+                    /* Queue all chunks at the same timestamp; picoquic can
+                     * split a chunk but cannot overrun its send queue node. */
+                    for (int off=0;off<SIZE;off+=QUANTUM) {
+                        int len=SIZE-off<QUANTUM ? SIZE-off : QUANTUM;
+                        assert(!picoquic_add_to_stream(a->client,4*i,payload+off,len,off+len==SIZE));
+                    }
+                } else {
+                    assert(!picoquic_add_to_stream(a->client,4*i,payload,i?SIZE:sizeof(payload),1));
+                }
                 if (i && mode==SP)
                     assert(!picoquic_set_stream_priority(a->client,4*i,15-2*((i-1)%F)));
             }

@@ -1,5 +1,7 @@
 # QUIC / 6G-Testbed 网络波动实验
 
+**QUIC 四流调度对比**　[八种调度算法与单用户完整性上界](REPORT.quic-stream-schedulers.zh-CN.md) · [同图对比](results/stream-curves/stagger.png) · [逐流完成时间](results/stream-curves/fct.csv)
+
 **多用户上行完整帧调度**：[每用户四流的单用户速率、错峰到达与完整帧折算上界](REPORT.quic-radio-completion.zh-CN.md) · [增强方案与复现](studies/completion/README.md) · [逐场景结果](results/completion/best.csv)
 
 **GBR-CC 论文复现**：[作者 MsQuic 端点、授权反馈与双环对照](REPORT.gbr-cc-reproduction.zh-CN.md) · [构建与复现](studies/gbr_cc/README.md)
