@@ -1,20 +1,24 @@
 """Draw all eight stream schedulers together with the published per-UE reference."""
 from pathlib import Path
-import sys
+import argparse
 import matplotlib as mpl
 mpl.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
 import pandas as pd
 
+ap = argparse.ArgumentParser()
+ap.add_argument("font",nargs="?")
+ap.add_argument("--large",action="store_true")
+args = ap.parse_args()
 root = Path(__file__).resolve().parents[2]/"results"
-out = root/"stream-curves"
+out = root/("stream-large" if args.large else "stream-curves")
 r = pd.read_csv(out/"rates.csv")
-best = pd.read_csv(root/"completion/best.csv")
+best = pd.read_csv(out/"best.csv" if args.large else root/"completion/best.csv")
 font = "Microsoft YaHei"
-if len(sys.argv)>1:
-    font_manager.fontManager.addfont(sys.argv[1])
-    font = font_manager.FontProperties(fname=sys.argv[1]).get_name()
+if args.font:
+    font_manager.fontManager.addfont(args.font)
+    font = font_manager.FontProperties(fname=args.font).get_name()
 ink, muted, grid = "#132f47", "#486176", "#dbe5ec"
 mpl.rcParams.update({"font.family":font,"font.size":11,"text.color":ink,"axes.labelcolor":muted,
     "xtick.color":muted,"ytick.color":muted,"axes.spines.right":False,"axes.spines.top":False,
@@ -44,12 +48,15 @@ def draw(ax,x,y,pol,example=False):
     size = {"FIFO":8.8,"SRPT":6.5,"SP":5.5}.get(pol,5.5)
     ax.plot(x,y,color=color,marker=marker,ms=size,lw=lw,ls=ls,
             mfc="none" if pol in ("FIFO","WRR-Q","SWRR") else color,mew=1.35,
-            markevery=[1] if example else None,clip_on=False)
+            markevery=[1] if example else ((1,2) if args.large else None),clip_on=False)
 
 
 for case,title in titles.items():
     k = 25 if case=="busy_late" else 15
     cap = "10–30" if case in ("solo","slow") else "40–80"
+    if args.large:
+        k = 50
+        cap = "40–120" if case in ("solo","slow") else "160–320"
     a = r[r.scenario==case]
     b = best[best.scenario==case].sort_values("K_ms")
     ref = b[b.K_ms==k].iloc[0]
@@ -57,7 +64,10 @@ for case,title in titles.items():
     ax = fig.add_axes([.075,.19,.555,.61])
     table = fig.add_axes([.665,.16,.313,.68])
     fig.text(.052,.922,title,fontsize=17,fontweight="bold")
-    fig.text(.052,.861,f"每用户 4 × 10 kB     /     上行共享 {cap} Mbps     /     空口按用户轮转     /     每个点 256 批",color=muted)
+    size = 125 if args.large else 10
+    fig.text(.052,.861,f"每用户 4 × {size} kB     /     上行共享 {cap} Mbps     /     空口按用户轮转     /     每个点 256 批",color=muted)
+    if args.large:
+        ax.axvspan(47.5,52.5,color="#e9f0f6",zorder=-2)
     ax.axvline(k,color="#8fa4b4",lw=1.25,ls=":")
     ax.set_axisbelow(True)
     ax.grid(axis="y",color=grid)
@@ -67,6 +77,10 @@ for case,title in titles.items():
     draw(ax,b.K_ms,b.bound_ue_Mbps,"ref")
     ax.set(xlabel="从本用户首帧提交起算的时限 K（ms）",ylabel="单用户完整帧交付速率（Mbps）",
            xlim=(4,61),xticks=range(5,61,5),ylim=(0,b.bound_ue_Mbps.max()*1.11))
+    if args.large:
+        ax.set(xticks=[5,20,35,50,65,80,95,110,125,140,150],xlim=(3,152))
+        ax.get_xticklabels()[3].set_fontweight("bold")
+        ax.get_xticklabels()[3].set_color(ink)
     table.set(xlim=(0,1),ylim=(0,1))
     table.axis("off")
     def label(x,y,t,**kw):
@@ -88,6 +102,45 @@ for case,title in titles.items():
             label(.74,y,f"{v.actual_ue_Mbps.iloc[0]:.2f}",ha="right")
             value=v.bound_ue_Mbps.iloc[0]
         label(.98,y,f"{value:.2f}",ha="right",fontweight="bold" if pol=="ref" else "normal")
-    fig.text(.052,.049,"黑虚线取上一版各 K 最强基线的逐用户折算上界。FIFO 与 SRPT 重合，圆环和圆心表示同一数值。右表单位为 Mbps。",fontsize=10.3,color=muted)
+    note = "浅色带标出 50 ms。黑虚线取本次各 K 最强基线的逐用户折算上界。FIFO 与 SRPT 重合。右表单位为 Mbps。" if args.large else "黑虚线取上一版各 K 最强基线的逐用户折算上界。FIFO 与 SRPT 重合，圆环和圆心表示同一数值。右表单位为 Mbps。"
+    fig.text(.052,.049,note,fontsize=10.3,color=muted)
     fig.savefig(out/(case+".png"))
+    plt.close(fig)
+
+
+if args.large:
+    cols = [f"stream{j}_50_B" for j in range(4)]
+    raw = pd.read_csv(out/"ue.csv.gz",usecols=["scenario","seed","batch","ue","policy",*cols])
+    example = raw.query('scenario=="stagger" and seed==86100 and batch==0 and ue==0').set_index("policy")
+    focus = pd.read_csv(out/"at-50ms.csv").query('scenario=="stagger"').set_index("policy")
+    fig, (left,right) = plt.subplots(1,2,figsize=(12.5,5.6),gridspec_kw={"width_ratios":[1,1.13]})
+    fig.subplots_adjust(left=.063,right=.974,bottom=.185,top=.75,wspace=.29)
+    fig.text(.046,.916,"50 ms 时，收到的字节分布在哪些流上？",fontsize=17,fontweight="bold")
+    fig.text(.046,.847,"4 用户错峰 0–8 ms   /   每用户 4 × 125 kB   /   上行共享 160–320 Mbps",color=muted)
+    left.set_title("首批用户 0 的接收进度（kB）",loc="left",fontsize=12,pad=11)
+    for j,pol in enumerate(["FIFO","RR","SP"]):
+        vals = example.loc[pol,cols].astype(float).to_numpy()/1000
+        bars = left.bar([i+(j-1)*.26 for i in range(4)],vals,.24,color=style[pol][1],label=pol)
+        left.bar_label(bars,labels=[f"{v:.1f}" if 0<v<125 else f"{v:.0f}" for v in vals],fontsize=8.5,padding=3)
+    left.set(xticks=range(4),xticklabels=["S1","S2","S3","S4"],ylim=(0,145),yticks=range(0,126,25))
+    left.axhline(125,ls=":",color=muted,zorder=-1)
+    left.set_axisbelow(True)
+    left.grid(axis="y",color=grid,lw=.7)
+    left.legend(loc="upper center",bbox_to_anchor=(.5,-.105),frameon=False,ncol=3)
+    right.set_title("全部 1,024 个用户样本的完整帧数分布",loc="left",fontsize=12,pad=11)
+    order = ["FIFO","RR","SP","WRR-Q","SWRR","WFQ-GPS","Tree","SRPT"]
+    start = pd.Series(0.,index=order)
+    for j,color in enumerate(["#cbd6de","#91c8d4","#2b88a0","#245488","#272c57"]):
+        share = focus.loc[order,f"users_{j}_frames"]/focus.loc[order,"ue_samples"]*100
+        right.barh(range(8),share,left=start,height=.68,label=f"{j} 帧",color=color)
+        for i,(v,l) in enumerate(zip(share,start)):
+            if v>=10:
+                right.text(l+v/2,i,f"{v:.1f}%",ha="center",va="center",color="white" if j>=2 else ink,fontsize=9)
+        start += share
+    right.set(yticks=range(8),yticklabels=["FIFO","RR","SP","WRR","SWRR","WFQ","依赖树","SRPT"],
+              xlim=(0,100),xticks=[],ylim=(7.5,-.5))
+    right.spines["bottom"].set_visible(False)
+    right.legend(loc="upper center",bbox_to_anchor=(.5,-.105),frameon=False,ncol=5,fontsize=9.8,
+                 columnspacing=1.15,handlelength=1.2)
+    fig.savefig(out/"progress-50ms.png")
     plt.close(fig)

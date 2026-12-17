@@ -11,7 +11,12 @@
 #include "picoquic_internal.h"
 #include "picoquic_bbr.h"
 
-enum { N=8, B=8, F=4, SIZE=10000, K=12, START=1100000, PERIOD=300000 };
+enum { N=8, B=8, F=4, START=1100000, PERIOD=300000 };
+#ifdef LARGE_STUDY
+enum { SIZE=125000, K=30, AIR_SCALE=4, SLOW_PERIOD=450000 };
+#else
+enum { SIZE=10000, K=12, AIR_SCALE=1, SLOW_PERIOD=PERIOD };
+#endif
 enum { FIFO, RR, B2, B4, B8, SP, WRR, FC, WFQ, SRPT, EDF, ADS, ADAPT, H3, GROUP,
        WRRQ, SWRR, WFQGPS, TREE, FIFOQ, MODES };
 enum { QUANTUM=1220 };
@@ -55,9 +60,14 @@ static uint64_t now, seed, free_at, grant_end;
 static int mode, air, last;
 static const Scenario *sc;
 static Packet *events;
-static double rate[800];
+/* Keep capacity draw keys below 2000, where the arrival draws begin. */
+enum { RATE_SLOTS=(START+B*SLOW_PERIOD)/5000 };
+_Static_assert(2*RATE_SLOTS<=2000, "overlapping random draw keys");
+static double rate[RATE_SLOTS];
+static int period;
 static uint8_t payload[160000];
-static uint64_t origin(int b) { return START + PERIOD*b; }
+_Static_assert(SIZE<=sizeof(payload), "stream payload buffer too small");
+static uint64_t origin(int b) { return START + period*b; }
 
 /* Counter-based random inputs. No scheduler consumes another UE's wait draws. */
 static double uniform(uint64_t x) {
@@ -69,10 +79,11 @@ static double uniform(uint64_t x) {
 }
 static void plan(void) {
     double z=0;
-    for (int i=0; i<800; ++i) {
+    for (int i=0; i<RATE_SLOTS; ++i) {
         double x=sqrt(-2*log(uniform(i*2)))*cos(2*M_PI*uniform(i*2+1));
         z=i ? 0.65*z+sqrt(1-0.65*0.65)*x : x;
         rate[i]=(sc->low+sc->high+(sc->high-sc->low)*erf(z/sqrt(2)))/2;
+        rate[i]*=AIR_SCALE;
     }
     for (int u=0; u<sc->n; ++u) {
         User *a=users+u;
@@ -262,7 +273,7 @@ static void send_one(int u,int side) {
         a->warm_free=(a->warm_free>now?a->warm_free:now)+((p->len+28)*8+19)/20;
         schedule(p,TO_SERVER,a->warm_free+50);
     } else {
-        int b=(now-START)/PERIOD;
+        int b=(now-START)/period;
         assert(b<B);
         uint64_t idx=++a->number[b], wait=0;
         uint64_t x=1000000+((b*N+u)*UINT64_C(1000000)+idx)*128;
@@ -273,7 +284,7 @@ static void send_one(int u,int side) {
 static uint64_t finish(uint64_t t, double bits) {
     for (;;) {
         int i=t/5000;
-        assert(i<800);
+        assert(i<RATE_SLOTS);
         uint64_t end=5000*(i+1);
         double available=rate[i]*(end-t);
         if (bits<=available) return t+(uint64_t)ceil(bits/rate[i]);
@@ -291,7 +302,7 @@ static int choose(void) {
         double cost=0;
         if (air==1) cost=a->history*exp(-(double)(now-a->hist_time)/20000);
         if (air==2) {
-            int b=(now-START)/PERIOD;
+            int b=(now-START)/period;
             /* Rotate the tie-break once per batch, never per packet. */
             cost=a->f[1+F*b].release*N+(u+seed+b)%sc->n;
         }
@@ -358,7 +369,7 @@ static void simulate(const char *cert, const char *key) {
                 if (!side && now>=START && wake>now+20000 &&
                     !a->client->path[0]->bytes_in_transit &&
                     picoquic_find_ready_stream(a->client)) {
-                    ++a->repolls[(now-START)/PERIOD];
+                    ++a->repolls[(now-START)/period];
                     wake=now+2000;
                     picoquic_reinsert_by_wake_time(a->q[side],a->client,wake);
                 }
@@ -400,6 +411,10 @@ static void simulate(const char *cert, const char *key) {
                 for (int j=0;j<F;++j) total+=f[j].own[k];
                 printf(",%d",total);
             }
+#ifdef LARGE_STUDY
+            /* Keep the split across streams for the focal 50 ms budget. */
+            for (int j=0;j<F;++j) printf(",%d",f[j].own[50/5-1]);
+#endif
             printf(",%d\n",users[u].repolls[b]);
         }
     }
@@ -407,12 +422,17 @@ static void simulate(const char *cert, const char *key) {
     while (events) { Packet *next=events->next; free(events); events=next; }
 }
 int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--profile")) {
+        printf("%d %d %d %d %d\n", SIZE,AIR_SCALE,K,PERIOD,SLOW_PERIOD);
+        return 0;
+    }
     if (argc!=7) return 2;
     int case_id=atoi(argv[3]);
     mode=atoi(argv[4]); air=atoi(argv[5]); seed=strtoul(argv[6],NULL,10);
     assert(case_id>=0 && case_id<(int)(sizeof(cases)/sizeof(*cases)));
     assert(mode>=0 && mode<MODES && air>=0 && air<4);
     sc=cases+case_id;
+    period=!strcmp(sc->name,"slow") ? SLOW_PERIOD : PERIOD;
     simulate(argv[1],argv[2]);
     return 0;
 }

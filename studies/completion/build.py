@@ -1,9 +1,14 @@
 """Compile instrumentation against a clean, already built picoquic checkout."""
+import argparse
 import subprocess as sp
-import sys
 from pathlib import Path
 
-root, out = map(lambda p: Path(p).resolve(), sys.argv[1:])
+ap = argparse.ArgumentParser()
+ap.add_argument("root", type=Path)
+ap.add_argument("out", type=Path)
+ap.add_argument("--large", action="store_true", help="125 kB per stream, fourfold air capacity")
+args = ap.parse_args()
+root, out = args.root.resolve(), args.out.resolve()
 here = Path(__file__).resolve().parent
 pin = "37bb5d28aaea417649a6d4facc15f54de7d55829"
 assert sp.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip() == pin
@@ -33,7 +38,7 @@ anchor = "            bytes += data_length;\n        }\n    }\n\n    return byte
 patch("frames.c", [(anchor, """            extern void observe_rx(picoquic_cnx_t*, uint64_t, uint64_t, size_t);
             observe_rx(cnx, stream_id, offset, data_length);
 """ + anchor)])
-sp.run(["cc", "-O3", "-std=gnu11", "-Wall", "-Wextra", "-I", src,
+sp.run(["cc", "-O3", "-std=gnu11", "-Wall", "-Wextra", *(["-DLARGE_STUDY"] if args.large else []), "-I", src,
         "-I", lib / "_deps/picotls-src/include", here / "sim.c",
         out / "streams.c", out / "frames.c", lib / "libpicoquic-core.a",
         *[tls / f"libpicotls-{x}.a" for x in ("openssl", "minicrypto", "core")],
