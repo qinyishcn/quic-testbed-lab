@@ -9,12 +9,15 @@ import pandas as pd
 
 ap = argparse.ArgumentParser()
 ap.add_argument("font",nargs="?")
-ap.add_argument("--large",action="store_true")
+group = ap.add_mutually_exclusive_group()
+group.add_argument("--large",action="store_true")
+group.add_argument("--random-sizes",action="store_true")
 args = ap.parse_args()
+large = args.large or args.random_sizes
 root = Path(__file__).resolve().parents[2]/"results"
-out = root/("stream-large" if args.large else "stream-curves")
+out = root/("stream-random" if args.random_sizes else "stream-large" if large else "stream-curves")
 r = pd.read_csv(out/"rates.csv")
-best = pd.read_csv(out/"best.csv" if args.large else root/"completion/best.csv")
+best = pd.read_csv(out/"best.csv" if large else root/"completion/best.csv")
 font = "Microsoft YaHei"
 if args.font:
     font_manager.fontManager.addfont(args.font)
@@ -48,13 +51,13 @@ def draw(ax,x,y,pol,example=False):
     size = {"FIFO":8.8,"SRPT":6.5,"SP":5.5}.get(pol,5.5)
     ax.plot(x,y,color=color,marker=marker,ms=size,lw=lw,ls=ls,
             mfc="none" if pol in ("FIFO","WRR-Q","SWRR") else color,mew=1.35,
-            markevery=[1] if example else ((1,2) if args.large else None),clip_on=False)
+            markevery=[1] if example else ((1,2) if large else None),clip_on=False)
 
 
 for case,title in titles.items():
     k = 25 if case=="busy_late" else 15
     cap = "10–30" if case in ("solo","slow") else "40–80"
-    if args.large:
+    if large:
         k = 50
         cap = "40–120" if case in ("solo","slow") else "160–320"
     a = r[r.scenario==case]
@@ -65,8 +68,9 @@ for case,title in titles.items():
     table = fig.add_axes([.665,.16,.313,.68])
     fig.text(.052,.922,title,fontsize=17,fontweight="bold")
     size = 125 if args.large else 10
-    fig.text(.052,.861,f"每用户 4 × {size} kB     /     上行共享 {cap} Mbps     /     空口按用户轮转     /     每个点 256 批",color=muted)
-    if args.large:
+    payload = "每用户随机四流，共 500 kB" if args.random_sizes else f"每用户 4 × {size} kB"
+    fig.text(.052,.861,f"{payload}     /     上行共享 {cap} Mbps     /     空口按用户轮转     /     每个点 256 批",color=muted)
+    if large:
         ax.axvspan(47.5,52.5,color="#e9f0f6",zorder=-2)
     ax.axvline(k,color="#8fa4b4",lw=1.25,ls=":")
     ax.set_axisbelow(True)
@@ -77,7 +81,7 @@ for case,title in titles.items():
     draw(ax,b.K_ms,b.bound_ue_Mbps,"ref")
     ax.set(xlabel="从本用户首帧提交起算的时限 K（ms）",ylabel="单用户完整帧交付速率（Mbps）",
            xlim=(4,61),xticks=range(5,61,5),ylim=(0,b.bound_ue_Mbps.max()*1.11))
-    if args.large:
+    if large:
         ax.set(xticks=[5,20,35,50,65,80,95,110,125,140,150],xlim=(3,152))
         ax.get_xticklabels()[3].set_fontweight("bold")
         ax.get_xticklabels()[3].set_color(ink)
@@ -103,6 +107,8 @@ for case,title in titles.items():
             value=v.bound_ue_Mbps.iloc[0]
         label(.98,y,f"{value:.2f}",ha="right",fontweight="bold" if pol=="ref" else "normal")
     note = "浅色带标出 50 ms。黑虚线取本次各 K 最强基线的逐用户折算上界。FIFO 与 SRPT 重合。右表单位为 Mbps。" if args.large else "黑虚线取上一版各 K 最强基线的逐用户折算上界。FIFO 与 SRPT 重合，圆环和圆心表示同一数值。右表单位为 Mbps。"
+    if args.random_sizes:
+        note = "浅色带标出 50 ms。黑虚线取各 K 最强基线的完整字节上界。右表按各自收到的字节计算上界，单位为 Mbps。"
     fig.text(.052,.049,note,fontsize=10.3,color=muted)
     fig.savefig(out/(case+".png"))
     plt.close(fig)
@@ -143,4 +149,56 @@ if args.large:
     right.legend(loc="upper center",bbox_to_anchor=(.5,-.105),frameon=False,ncol=5,fontsize=9.8,
                  columnspacing=1.15,handlelength=1.2)
     fig.savefig(out/"progress-50ms.png")
+    plt.close(fig)
+
+
+if args.random_sizes:
+    # Pair the same arrival window and user across policies.
+    sizes = [f"size{i}_B" for i in range(4)]
+    received = [f"stream{i}_50_B" for i in range(4)]
+    use = ["scenario","seed","batch","ue","policy",*received,*sizes]
+    raw = pd.read_csv(out/"ue.csv.gz",usecols=use)
+    sample = raw.query('scenario=="stagger" and seed==86100 and batch==0 and ue==1').set_index("policy")
+    fig, axes = plt.subplots(1,3,figsize=(12,4.6),sharey=True)
+    fig.subplots_adjust(top=.69,bottom=.23,left=.065,right=.975,wspace=.13)
+    fig.text(.038,.895,"同一用户的四条流  ·  50 ms 内收到多少数据",fontsize=17,fontweight="bold")
+    fig.text(.038,.804,"4 用户错峰   /   种子 86100，第 0 批，用户 1   /   横条全长为该流大小，单位为 kB",color=muted)
+    for ax,pol in zip(axes,["FIFO","RR","SRPT"]):
+        row = sample.loc[pol]
+        target = row[sizes].astype(float).to_numpy()/1000
+        actual = row[received].astype(float).to_numpy()/1000
+        full = target==actual
+        ax.barh(range(4),target,color="#e2eaf0",height=.60)
+        ax.barh(range(4),actual,color=["#087b70" if ok else "#d38527" for ok in full],height=.60)
+        for j,val in enumerate(actual):
+            ax.text(target[j]+5,j,f"{val:.1f} / {target[j]:.1f}",va="center",fontsize=9.5)
+        ax.set(xlim=(0,455),ylim=(3.55,-.55),xticks=[],yticks=range(4),yticklabels=["S1","S2","S3","S4"])
+        ax.set_title(f"{pol}    {full.sum()} 帧  ·  {target[full].sum():.1f} kB",fontsize=11.8,loc="left",pad=10)
+        ax.spines["bottom"].set_visible(False)
+    fig.text(.06,.086,"绿色表示收齐，橙色表示部分收到，浅灰色表示尚未收到。各栏标题只统计完整交付的帧。",color=muted,fontsize=10.6)
+    fig.savefig(out/"progress-50ms.png")
+    plt.close(fig)
+
+    names = ["FIFO","SP","RR","SRPT","Tree","WFQ-GPS","SWRR","WRR-Q"]
+    compare = pd.read_csv(out/"vs-fixed.csv").query('scenario=="stagger"').set_index("policy").loc[names]
+    fig,ax = plt.subplots(figsize=(10.6,5.6))
+    fig.subplots_adjust(top=.77,bottom=.16,left=.145,right=.94)
+    fig.text(.05,.91,"总量不变，流长随机后哪些策略受益？",fontsize=17,fontweight="bold")
+    fig.text(.05,.837,"4 用户错峰 0–8 ms   /   每人 500 kB   /   50 ms 单用户完整帧交付速率（Mbps）",color=muted)
+    for j,(_,row) in enumerate(compare.iterrows()):
+        a,b = row.actual_ue_Mbps_fixed,row.actual_ue_Mbps_random
+        ax.hlines(j,min(a,b),max(a,b),lw=2.3,color="#b5c3d0")
+        for value,color,sign in [(a,"#57708d",-1 if a<b else 1),(b,"#007a68",1 if a<b else -1)]:
+            ax.scatter(value,j,s=57,color=color,zorder=3)
+            ax.text(value+.83*sign,j,f"{value:.2f}",ha="left" if sign>0 else "right",va="center",color=color,fontsize=10.1)
+    ax.set(xlim=(-4.5,46),ylim=(7.6,-.6),xticks=range(0,46,5),yticks=range(8),
+           yticklabels=["FIFO","SP","RR","SRPT","依赖树","WFQ","SWRR","WRR"])
+    ax.set_axisbelow(True)
+    ax.grid(axis="x",color=grid)
+    for side in ("left","bottom"):
+        ax.spines[side].set_visible(False)
+    ax.tick_params(length=0,pad=7)
+    fig.text(.35,.035,"●  等长四流",color="#57708d",fontweight="bold")
+    fig.text(.55,.035,"●  随机四流",color="#007a68",fontweight="bold")
+    fig.savefig(out/"vs-fixed.png")
     plt.close(fig)

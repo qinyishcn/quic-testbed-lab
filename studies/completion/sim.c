@@ -20,6 +20,14 @@ enum { SIZE=10000, K=12, AIR_SCALE=1, SLOW_PERIOD=PERIOD };
 enum { FIFO, RR, B2, B4, B8, SP, WRR, FC, WFQ, SRPT, EDF, ADS, ADAPT, H3, GROUP,
        WRRQ, SWRR, WFQGPS, TREE, FIFOQ, MODES };
 enum { QUANTUM=1220 };
+#ifdef RANDOM_SIZES
+enum { MIN_FRAME=25000, EXTRA=F*(SIZE-MIN_FRAME), MAX_FRAME=MIN_FRAME+EXTRA };
+#define PROFILE_SUFFIX " random"
+#else
+enum { MAX_FRAME=SIZE };
+#define PROFILE_SUFFIX ""
+#endif
+enum { WARM_BYTES=160000 };
 static const int weight[F]={1,1,2,4};
 static const char *names[] = {"FIFO","RR","Batch2","Batch4","Batch8","SP","WRR","FC","WFQ",
     "SRPT","EDF-SRPT","ADS","Adaptive","H3-mix","Group",
@@ -35,8 +43,8 @@ static const Scenario cases[] = {
 typedef struct {
     uint64_t release, done, reply;
     double virtual_start;
-    int delivered, bytes, at[K], own[K];
-    unsigned char seen[SIZE];
+    int size, delivered, bytes, at[K], own[K];
+    unsigned char seen[MAX_FRAME];
 } Frame;
 typedef struct packet {
     struct packet *next;
@@ -65,8 +73,7 @@ enum { RATE_SLOTS=(START+B*SLOW_PERIOD)/5000 };
 _Static_assert(2*RATE_SLOTS<=2000, "overlapping random draw keys");
 static double rate[RATE_SLOTS];
 static int period;
-static uint8_t payload[160000];
-_Static_assert(SIZE<=sizeof(payload), "stream payload buffer too small");
+static uint8_t payload[(int)MAX_FRAME>(int)WARM_BYTES ? MAX_FRAME : WARM_BYTES];
 static uint64_t origin(int b) { return START + period*b; }
 
 /* Counter-based random inputs. No scheduler consumes another UE's wait draws. */
@@ -88,10 +95,32 @@ static void plan(void) {
     for (int u=0; u<sc->n; ++u) {
         User *a=users+u;
         a->f[0].release=230000;
+        a->f[0].size=WARM_BYTES;
         for (int b=0; b<B; ++b) {
             int shift=u==(int)((seed+b)%sc->n) ? 0 : (int)(uniform(2000+N*b+u)*sc->spread);
-            for (int j=0; j<F; ++j)
-                a->f[1+F*b+j].release=origin(b)+shift+sc->step*j;
+            Frame *frames=&a->f[1+F*b];
+#ifdef RANDOM_SIZES
+            /* Disjoint draw keys. Share sizes across policies AND scenarios. */
+            int cut[F+1]={0};
+            cut[F]=EXTRA;
+            for (int j=1;j<F;++j) {
+                int x=(int)(uniform(3000+(N*b+u)*F+j)*(EXTRA+1));
+                int t=j;
+                while (t>1 && cut[t-1]>x) { cut[t]=cut[t-1]; --t; }
+                cut[t]=x;
+            }
+#endif
+            int total=0;
+            for (int j=0; j<F; ++j) {
+                frames[j].release=origin(b)+shift+sc->step*j;
+#ifdef RANDOM_SIZES
+                frames[j].size=MIN_FRAME+cut[j+1]-cut[j];
+#else
+                frames[j].size=SIZE;
+#endif
+                total+=frames[j].size;
+            }
+            assert(total==F*SIZE);
         }
     }
 }
@@ -105,7 +134,7 @@ static int callback(picoquic_cnx_t *c, uint64_t id, uint8_t *data, size_t len,
     if (e==picoquic_callback_stream_fin) {
         if (c->client_mode) f->reply=now;
         else {
-            assert(f->delivered==(id ? SIZE : (int)sizeof(payload)) && !f->done);
+            assert(f->delivered==f->size && !f->done);
             f->done=now;
             return picoquic_add_to_stream(c,id,(const uint8_t*)"A",1,1);
         }
@@ -114,9 +143,9 @@ static int callback(picoquic_cnx_t *c, uint64_t id, uint8_t *data, size_t len,
 }
 void observe_rx(picoquic_cnx_t *c, uint64_t id, uint64_t offset, size_t len) {
     if (c->client_mode || !id) return;
-    assert(id%4==0 && id/4<=B*F && offset+len<=SIZE);
+    assert(id%4==0 && id/4<=B*F);
     Frame *f=&((User*)c->callback_ctx)->f[id/4];
-    assert(now>=f->release);
+    assert(now>=f->release && offset+len<=(size_t)f->size);
     int before=f->bytes;
     for (size_t i=offset; i<offset+len; ++i)
         if (!f->seen[i]) { f->seen[i]=1; ++f->bytes; }
@@ -128,22 +157,24 @@ void observe_rx(picoquic_cnx_t *c, uint64_t id, uint64_t offset, size_t len) {
     }
 }
 
-/* At an arrival, solve sum(clamp((V-start_i)*w_i,0,SIZE)) = new bytes
+/* At an arrival, solve sum(clamp((V-start_i)*w_i,0,size_i)) = new bytes
  * served since the batch began. A deleted stream has already sent all data.
  * Tags use the QUIC new-data service clock, not ACK or radio deliveries. */
 static double virtual_time(User *a, int i) {
-    int j=(i-1)%F, base=i-j, served=0;
+    int j=(i-1)%F, base=i-j, served=0, total=0;
     double active_weight=0, weighted_start=0, end[F], max_end=0;
     for (int t=0;t<j;++t) {
         picoquic_stream_head_t *s=picoquic_find_stream(a->client,4*(base+t));
-        served+=s ? (int)s->sent_offset : SIZE;
+        int size=a->f[base+t].size;
+        total+=size;
+        served+=s ? (int)s->sent_offset : size;
         double start=a->f[base+t].virtual_start;
         active_weight+=weight[t];
         weighted_start+=start*weight[t];
-        end[t]=start+(double)SIZE/weight[t];
+        end[t]=start+(double)size/weight[t];
         max_end=fmax(max_end,end[t]);
     }
-    if (served==j*SIZE) return max_end;
+    if (served==total) return max_end;
     for (;;) {
         assert(active_weight>0);
         double v=(served+weighted_start)/active_weight;
@@ -152,7 +183,7 @@ static double virtual_time(User *a, int i) {
         if (t==j) return v;
         active_weight-=weight[t];
         weighted_start-=a->f[base+t].virtual_start*weight[t];
-        served-=SIZE;
+        served-=a->f[base+t].size;
         end[t]=INFINITY;
     }
 }
@@ -162,7 +193,7 @@ static double virtual_time(User *a, int i) {
 static double score(picoquic_cnx_t *c, picoquic_stream_head_t *s) {
     User *a=c->callback_ctx;
     int i=s->stream_id/4, j=(i-1)%F;
-    int sent=(int)s->sent_offset, rem=SIZE-sent;
+    int sent=(int)s->sent_offset, rem=a->f[i].size-sent;
     picoquic_path_t *p=c->path[0];
     double rtt=fmax(1,p->smoothed_rtt), pace=fmax(1,p->pacing.rate);
     Frame *f=a->f+i;
@@ -186,11 +217,11 @@ static double score(picoquic_cnx_t *c, picoquic_stream_head_t *s) {
     case FC: return sent;
     case WFQ: return (sent+fmin(1220,rem))/weight[j];
     case SRPT: return rem;
-    case EDF: return (double)f->release*(SIZE+1)+rem;
+    case EDF: return (double)f->release*(MAX_FRAME+1)+rem;
     case ADS: {
         double slack=15000-(double)(now-f->release)-rtt/2-rem*1e6/pace;
         double time_weight=slack>0 ? slack/15000 : 1e5+fmin(1,-slack/15000);
-        return (0.5*time_weight+0.25)*rem/SIZE;
+        return (0.5*time_weight+0.25)*rem/f->size;
     }
     case ADAPT: return 1.25*8*p->cwin/rtt>8.0*SIZE*F/15000 ?
                        (double)s->last_time_data_sent : -j;
@@ -200,7 +231,7 @@ static double score(picoquic_cnx_t *c, picoquic_stream_head_t *s) {
         for (int t=base+2*g;t<base+2*g+2;++t) {
             picoquic_stream_head_t *x=picoquic_find_stream(c,4*t);
             if (x) total+=x->sent_offset;
-            else if (t<a->next) total+=SIZE;
+            else if (t<a->next) total+=a->f[t].size;
         }
         return total/(g ? 1.0 : 2.0)*10+j;
     }
@@ -343,16 +374,17 @@ static void simulate(const char *cert, const char *key) {
                     assert(a->f[i-1].reply && a->f[i-1].reply<origin((i-1)/F));
                     assert(!a->head);
                 }
+                int size=a->f[i].size;
                 if (i && mode>=WRRQ) {
                     if (mode==WFQGPS) a->f[i].virtual_start=virtual_time(a,i);
                     /* Queue all chunks at the same timestamp; picoquic can
                      * split a chunk but cannot overrun its send queue node. */
-                    for (int off=0;off<SIZE;off+=QUANTUM) {
-                        int len=SIZE-off<QUANTUM ? SIZE-off : QUANTUM;
-                        assert(!picoquic_add_to_stream(a->client,4*i,payload+off,len,off+len==SIZE));
+                    for (int off=0;off<size;off+=QUANTUM) {
+                        int len=size-off<QUANTUM ? size-off : QUANTUM;
+                        assert(!picoquic_add_to_stream(a->client,4*i,payload+off,len,off+len==size));
                     }
                 } else {
-                    assert(!picoquic_add_to_stream(a->client,4*i,payload,i?SIZE:sizeof(payload),1));
+                    assert(!picoquic_add_to_stream(a->client,4*i,payload,size,1));
                 }
                 if (i && mode==SP)
                     assert(!picoquic_set_stream_priority(a->client,4*i,15-2*((i-1)%F)));
@@ -390,7 +422,7 @@ static void simulate(const char *cert, const char *key) {
             Frame *f=users[u].f+1+b*F;
             printf("%s,%s,%s,%lu,%d,%d,%lu",sc->name,airs[air],names[mode],seed,b,u,f->release-origin(b));
             for (int j=0;j<F;++j) {
-                if (f[j].bytes!=SIZE || !f[j].reply || f[j].reply>=origin(b+1)) {
+                if (f[j].bytes!=f[j].size || !f[j].reply || f[j].reply>=origin(b+1)) {
                     fprintf(stderr,"%s %s %s seed %lu batch %d ue %d stream %d start %lu unique %d done %lu reply %lu\n",
                         sc->name,airs[air],names[mode],seed,b,u,j,f[j].release,f[j].bytes,f[j].done,f[j].reply);
                     exit(1);
@@ -401,7 +433,7 @@ static void simulate(const char *cert, const char *key) {
             for (int k=0;k<K;++k) {
                 int total=0;
                 for (int j=0;j<F;++j) {
-                    assert(f[j].done>origin(b)+(k+1)*5000 || f[j].at[k]==SIZE);
+                    assert(f[j].done>origin(b)+(k+1)*5000 || f[j].at[k]==f[j].size);
                     total+=f[j].at[k];
                 }
                 printf(",%d",total);
@@ -415,6 +447,9 @@ static void simulate(const char *cert, const char *key) {
             /* Keep the split across streams for the focal 50 ms budget. */
             for (int j=0;j<F;++j) printf(",%d",f[j].own[50/5-1]);
 #endif
+#ifdef RANDOM_SIZES
+            for (int j=0;j<F;++j) printf(",%d",f[j].size);
+#endif
             printf(",%d\n",users[u].repolls[b]);
         }
     }
@@ -423,7 +458,7 @@ static void simulate(const char *cert, const char *key) {
 }
 int main(int argc,char **argv) {
     if (argc==2 && !strcmp(argv[1],"--profile")) {
-        printf("%d %d %d %d %d\n", SIZE,AIR_SCALE,K,PERIOD,SLOW_PERIOD);
+        printf("%d %d %d %d %d%s\n", SIZE,AIR_SCALE,K,PERIOD,SLOW_PERIOD,PROFILE_SUFFIX);
         return 0;
     }
     if (argc!=7) return 2;

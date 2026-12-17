@@ -17,14 +17,21 @@ added = ["WRR-Q","SWRR","WFQ-GPS","Tree","FIFO-Q"]
 samples = 32*8
 
 
-def analyze(large=False):
-    out = results / ("stream-large" if large else "stream-curves")
+def analyze(large=False, random_sizes=False):
+    large = large or random_sizes
+    out = results / ("stream-random" if random_sizes else "stream-large" if large else "stream-curves")
     times = list(range(5,151 if large else 61,5))
     size = 125000 if large else 10000
-    kb = size*8/1000
     if large:
         raw = pd.read_csv(out/"ue.csv.gz")
         assert set(raw.policy)==set(retained+added) and set(raw.air)=={"RR"}
+        if random_sizes:
+            length_cols = [f"size{j}_B" for j in range(4)]
+            keys = ["seed","batch","ue"]
+            sizes = raw[keys+length_cols].drop_duplicates()
+            assert not sizes.duplicated(keys).any() and len(sizes)==samples*8
+            sizes.to_csv(out/"sizes.csv",index=False)
+            masks = ((np.arange(16)[:,None] >> np.arange(4)) & 1)
     else:
         extra = pd.read_csv(out/"additional.csv.gz")
         assert set(extra.policy)==set(added) and set(extra.air)=={"RR"}
@@ -50,6 +57,12 @@ def analyze(large=False):
             end = x[[f"done{i}_us" for i in range(4)]].to_numpy()
             relative = end-off[:,None]
             release = np.arange(4)*(2000 if case=="streams" else 0)
+            lengths = x[length_cols].to_numpy() if random_sizes else np.full_like(end,size)
+            if random_sizes:
+                assert np.all(lengths.sum(axis=1)==500000) and lengths.min()>=25000
+                # All 16 subsets, including empty. A future frame cannot count.
+                costs = lengths @ masks.T
+                ready = (masks*release).max(axis=1)
             fct = (relative-release)/1000
             assert fct.min()>=0 and end.max()<period
             own = x[[f"own{k}_B" for k in times]].to_numpy()
@@ -58,23 +71,41 @@ def analyze(large=False):
             assert np.all(cell<=own) and np.array_equal(own[off==0],cell[off==0])
             if large:
                 split = x[[f"stream{j}_50_B" for j in range(4)]].to_numpy()
-                assert np.all((split>=0)&(split<=size))
+                assert np.all((split>=0)&(split<=lengths))
                 assert np.array_equal(split.sum(axis=1),x.own50_B.to_numpy())
-                assert np.all(split[relative<=50000]==size)
+                assert np.all(split[relative<=50000]==lengths[relative<=50000])
             role = "baseline" if pol in native else "control" if pol=="FIFO-Q" else "enhancement"
             key = dict(scenario=case,users=n,air="RR",policy=pol,role=role,ue_samples=len(off))
-            for j,name in enumerate(["S1","S2","S3","S4","all"]):
-                a = fct[:,j] if j<4 else fct.ravel()
+            groups = {f"S{j+1}":fct[:,j] for j in range(4)}
+            groups["all"] = fct.ravel()
+            if random_sizes:
+                ordered = np.take_along_axis(fct,lengths.argsort(axis=1,kind="stable"),axis=1)
+                groups.update(shortest=ordered[:,0],longest=ordered[:,-1])
+            for name,a in groups.items():
                 fcts.append(dict(**key,stream=name,mean_ms=a.mean(),p50_ms=np.median(a),
                                  p95_ms=np.quantile(a,.95),p99_ms=np.quantile(a,.99)))
             for i,k in enumerate(times):
-                count = (relative<=k*1000).sum(axis=1)
-                bound = own[:,i]//size
-                assert np.all(count<=bound) and np.all(own[:,i]<=size*(release<=k*1000).sum())
-                actual = count*kb/k
-                gap = (bound-count)*kb/k
+                done = relative<=k*1000
+                count = done.sum(axis=1)
+                full = (done*lengths).sum(axis=1)
+                budget = own[:,i]
+                assert np.all(budget<=lengths[:,release<=k*1000].sum(axis=1))
+                if random_sizes:
+                    valid = (costs<=budget[:,None]) & (ready<=k*1000)
+                    upper = np.where(valid,costs,0).max(axis=1)
+                    # Maximizing count and maximizing complete bytes are separate objectives.
+                    bound = (valid*masks.sum(axis=1)).max(axis=1)
+                else:
+                    bound = budget//size
+                    upper = bound*size
+                assert np.all(count<=bound) and np.all((full<=upper)&(upper<=budget))
+                actual = full*8/(1000*k)
+                gap = (upper-full)*8/(1000*k)
+                upper_mean = upper.mean()*8/(1000*k)
+                if not random_sizes:
+                    upper_mean = bound.mean()*(size*8/1000)/k
                 by_policy[pol,k] = actual.reshape(32,-1).mean(axis=1)
-                row = dict(**key,K_ms=k,actual_ue_Mbps=actual.mean(),bound_ue_Mbps=bound.mean()*kb/k,
+                row = dict(**key,K_ms=k,actual_ue_Mbps=actual.mean(),bound_ue_Mbps=upper_mean,
                            gap_ue_Mbps=gap.mean(),any_frame_pct=100*(count>0).mean(),
                            all_four_pct=100*(count==4).mean(),repolls=int(x.repolls.sum()))
                 if large:
@@ -82,6 +113,15 @@ def analyze(large=False):
                     row.update(period_ms=period//1000,frames=int(count.sum()),bound_frames=int(bound.sum()),
                                gap_lo_Mbps=lo,gap_hi_Mbps=hi,
                                gain_pct=100*gap.mean()/actual.mean() if actual.sum() else np.nan)
+                    if random_sizes:
+                        # Second ceiling: do not replace any actually completed stream.
+                        keep = (done.astype(int) @ masks.T)==count[:,None]
+                        kept = np.where(valid & keep,costs,0).max(axis=1)
+                        assert np.all((full<=kept)&(kept<=upper))
+                        row.update(complete_bytes=int(full.sum()),bound_bytes=int(upper.sum()),
+                                   keep_bound_Mbps=kept.mean()*8/(1000*k),
+                                   frames_per_user=count.mean(),shortest_done_pct=100*(
+                                       done[np.arange(len(x)),lengths.argmin(axis=1)]).mean())
                 elif pol in retained:
                     r = reference.loc[case,pol,k]
                     for field in ("actual_ue_Mbps","bound_ue_Mbps","gap_ue_Mbps","any_frame_pct","all_four_pct"):
@@ -93,8 +133,11 @@ def analyze(large=False):
             if not large:
                 assert win==winners.loc[(case,k),"policy"]
             best.append(rows[win,k])
-            for p,q in [("SWRR","WRR-Q"),("WFQ-GPS","WRR-Q"),("FIFO-Q","FIFO"),
-                        ("SRPT","FIFO"),("Tree","FIFO-Q"),("WRR-Q","WRR")]:
+            pairs = [("SWRR","WRR-Q"),("WFQ-GPS","WRR-Q"),("FIFO-Q","FIFO"),
+                     ("SRPT","FIFO"),("Tree","FIFO-Q"),("WRR-Q","WRR")]
+            if random_sizes:
+                pairs += [("SP","FIFO"),("RR","FIFO"),("SRPT","SP")]
+            for p,q in pairs:
                 d = by_policy[p,k]-by_policy[q,k]
                 lo,hi = np.quantile(boot@d,[.025,.975])
                 comparisons.append(dict(scenario=case,K_ms=k,policy=p,reference=q,
@@ -120,6 +163,18 @@ def analyze(large=False):
             repolls=int(raw.repolls.sum()),points=len(df),best_points=len(best),
             max_done_us_by_case=raw.groupby("scenario")[[f"done{i}_us" for i in range(4)]].max().max(axis=1).to_dict(),
             sha256=hashlib.sha256((out/"ue.csv.gz").read_bytes()).hexdigest())
+        if random_sizes:
+            vals = sizes[length_cols].to_numpy()
+            del audit["frame_bytes"]
+            audit.update(total_bytes=500000,unique_inputs=len(sizes),min_bytes=int(vals.min()),
+                         max_bytes=int(vals.max()),mean_bytes=vals.mean(),subsets=16)
+            prior = pd.read_csv(results/"stream-large/at-50ms.csv")
+            cols = ["scenario","policy","actual_ue_Mbps","bound_ue_Mbps","frames","ue_samples"]
+            change = focus[cols].merge(prior[cols],on=["scenario","policy"],suffixes=("_random","_fixed"),
+                                       validate="one_to_one")
+            assert len(change)==len(focus) and (change.ue_samples_fixed==change.ue_samples_random).all()
+            change["delta_Mbps"] = change.actual_ue_Mbps_random-change.actual_ue_Mbps_fixed
+            change.to_csv(out/"vs-fixed.csv",index=False,float_format="%.6f")
         (out/"checks.json").write_text(json.dumps(audit,indent=2)+"\n",encoding="utf-8")
         print(audit)
         return
@@ -134,5 +189,8 @@ def analyze(large=False):
 
 if __name__=="__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--large", action="store_true")
-    analyze(ap.parse_args().large)
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--large", action="store_true")
+    group.add_argument("--random-sizes", action="store_true")
+    args = ap.parse_args()
+    analyze(args.large,args.random_sizes)

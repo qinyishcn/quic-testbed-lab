@@ -1,0 +1,30 @@
+{
+  "air_scale": 4,
+  "period_ms": 300,
+  "slow_period_ms": 450,
+  "runs": 3520,
+  "user_batches": 126720,
+  "frames": 506880,
+  "repolls": 1,
+  "points": 3300,
+  "best_points": 300,
+  "max_done_us_by_case": {
+    "busy": 199638,
+    "busy_late": 229841,
+    "clean": 93260,
+    "late": 160548,
+    "slow": 294965,
+    "solo": 95827,
+    "stagger": 110204,
+    "streams": 110662,
+    "sync": 110957,
+    "wide": 113712
+  },
+  "sha256": "8495d1f6bdabf441ff11778119a01365e091d722e75dac6fc2b7318370cc5481",
+  "total_bytes": 500000,
+  "unique_inputs": 2048,
+  "min_bytes": 25051,
+  "max_bytes": 409112,
+  "mean_bytes": 125000.0,
+  "subsets": 16
+}
